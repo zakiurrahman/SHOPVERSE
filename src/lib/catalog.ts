@@ -6,7 +6,11 @@ const CATALOG_KEY = "shopverse:products";
 
 type GlobalCatalog = {
   products?: Product[];
+  redisSkipUntil?: number;
 };
+
+const REDIS_COOLDOWN_MS = 30_000;
+const REDIS_TIMEOUT_MS = 2_500;
 
 function globalStore(): GlobalCatalog {
   const g = globalThis as typeof globalThis & { __shopverseCatalog?: GlobalCatalog };
@@ -14,11 +18,15 @@ function globalStore(): GlobalCatalog {
   return g.__shopverseCatalog;
 }
 
-function filePath() {
+function runtimeCatalogPath() {
   // Local: persistent project file. On Vercel: /tmp (instance lifetime).
   if (process.env.VERCEL) {
     return path.join("/tmp", "shopverse-products.json");
   }
+  return path.join(process.cwd(), "data", "products.json");
+}
+
+function bundledCatalogPath() {
   return path.join(process.cwd(), "data", "products.json");
 }
 
@@ -36,11 +44,31 @@ function hasRedis() {
   return Boolean(redisCredentials());
 }
 
+function redisTemporarilyUnavailable() {
+  return Date.now() < (globalStore().redisSkipUntil ?? 0);
+}
+
+function markRedisUnavailable() {
+  globalStore().redisSkipUntil = Date.now() + REDIS_COOLDOWN_MS;
+}
+
+function markRedisAvailable() {
+  globalStore().redisSkipUntil = 0;
+}
+
 async function getRedis() {
   const creds = redisCredentials();
   if (!creds) throw new Error("Redis credentials are not configured");
   const { Redis } = await import("@upstash/redis");
-  return new Redis(creds);
+  return new Redis({
+    ...creds,
+    retry: false,
+    signal: () => AbortSignal.timeout(REDIS_TIMEOUT_MS),
+  });
+}
+
+function logCatalogError(message: string, error: unknown) {
+  console.error(message, error);
 }
 
 export function persistenceMode(): "redis" | "file" | "memory" {
@@ -50,9 +78,9 @@ export function persistenceMode(): "redis" | "file" | "memory" {
 }
 
 /** Returns the stored catalog, or null only if the store was never written. An empty array is valid (admin deleted everything). */
-async function readFileCatalog(): Promise<Product[] | null> {
+async function readCatalogFile(target: string): Promise<Product[] | null> {
   try {
-    const raw = await fs.readFile(filePath(), "utf8");
+    const raw = await fs.readFile(target, "utf8");
     const parsed = JSON.parse(raw) as Product[];
     if (Array.isArray(parsed)) return parsed;
   } catch {
@@ -62,7 +90,7 @@ async function readFileCatalog(): Promise<Product[] | null> {
 }
 
 async function writeFileCatalog(products: Product[]) {
-  const target = filePath();
+  const target = runtimeCatalogPath();
   await fs.mkdir(path.dirname(target), { recursive: true });
   await fs.writeFile(target, JSON.stringify(products, null, 2), "utf8");
 }
@@ -79,14 +107,23 @@ async function writeRedisCatalog(products: Product[]) {
   await redis.set(CATALOG_KEY, products);
 }
 
-export async function getCatalog(): Promise<Product[]> {
+async function loadCatalog(): Promise<Product[]> {
   const store = globalStore();
 
-  if (hasRedis()) {
-    const fromRedis = await readRedisCatalog();
-    if (fromRedis !== null) {
-      store.products = fromRedis;
-      return structuredClone(fromRedis);
+  if (hasRedis() && !redisTemporarilyUnavailable()) {
+    try {
+      const fromRedis = await readRedisCatalog();
+      markRedisAvailable();
+      if (fromRedis !== null) {
+        store.products = fromRedis;
+        return structuredClone(fromRedis);
+      }
+    } catch (error) {
+      markRedisUnavailable();
+      logCatalogError(
+        "SHOPVERSE Redis read failed; falling back to the local catalog",
+        error,
+      );
     }
   }
 
@@ -94,27 +131,57 @@ export async function getCatalog(): Promise<Product[]> {
     return structuredClone(store.products);
   }
 
-  const fromFile = await readFileCatalog();
-  if (fromFile !== null) {
-    store.products = fromFile;
-    return structuredClone(fromFile);
+  const fromRuntimeFile = await readCatalogFile(runtimeCatalogPath());
+  if (fromRuntimeFile !== null) {
+    store.products = fromRuntimeFile;
+    return structuredClone(fromRuntimeFile);
+  }
+
+  if (process.env.VERCEL) {
+    const fromRepo = await readCatalogFile(bundledCatalogPath());
+    if (fromRepo !== null) {
+      store.products = fromRepo;
+      return structuredClone(fromRepo);
+    }
   }
 
   // First run ever: seed the sample catalog once.
   store.products = structuredClone(seedProducts);
   if (!process.env.VERCEL || hasRedis()) {
-    await saveCatalog(store.products);
+    try {
+      await saveCatalog(store.products);
+    } catch (error) {
+      logCatalogError("SHOPVERSE catalog seed save failed", error);
+    }
   }
   return structuredClone(store.products);
+}
+
+export async function getCatalog(): Promise<Product[]> {
+  try {
+    return await loadCatalog();
+  } catch (error) {
+    logCatalogError("SHOPVERSE catalog load failed; using seed products", error);
+    return structuredClone(seedProducts);
+  }
 }
 
 export async function saveCatalog(products: Product[]): Promise<{ mode: string }> {
   const store = globalStore();
   store.products = structuredClone(products);
 
-  if (hasRedis()) {
-    await writeRedisCatalog(products);
-    return { mode: "redis" };
+  if (hasRedis() && !redisTemporarilyUnavailable()) {
+    try {
+      await writeRedisCatalog(products);
+      markRedisAvailable();
+      return { mode: "redis" };
+    } catch (error) {
+      markRedisUnavailable();
+      logCatalogError(
+        "SHOPVERSE Redis write failed; saving to the local catalog instead",
+        error,
+      );
+    }
   }
 
   try {
